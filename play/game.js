@@ -8151,7 +8151,7 @@ function drawScarabs() {
       ctx.fillRect(28, ly + 4, 6, 4);
     }
   }
-  pixelText(mini.phase === 'pick' ? 'BACK A BEETLE: LEFT RIGHT  Z BETS'
+  pixelText(mini.phase === 'pick' ? 'PICK A BEETLE: LEFT RIGHT  Z PICKS'
                                   : 'RUN, LITTLE GODS, RUN', 68, 148, '#9a8fb0');
 }
 
