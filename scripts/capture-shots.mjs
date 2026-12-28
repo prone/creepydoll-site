@@ -54,14 +54,16 @@ const SHOTS = [
   { name: 'boss-wyrm', setup: `
       level = 6; resetGame(); state = 'play'; startBoss(); player.invuln = 999999;
       boss.breathCd = 1; player.x = 100; await fr(60);` },
-  { name: 'boss-ghidorah', setup: `
+  { name: 'boss-stormking', setup: `
       level = 7; resetGame(); state = 'play'; startBoss(); player.invuln = 999999;
       boss.pickCd = 1; boss.gustCd = 9999; player.x = 60; await fr(75);` },
 ];
 
+// name shots on the command line to retake only those
+const only = process.argv.slice(2);
 const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1000, height: 620 } });
-for (const shot of SHOTS) {
+for (const shot of SHOTS.filter(s => !only.length || only.includes(s.name))) {
   await page.goto(GAME);
   await page.evaluate(async () => {
     for (let i = 0; i < 8; i++) await new Promise(r => requestAnimationFrame(r));

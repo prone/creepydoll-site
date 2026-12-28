@@ -18,12 +18,23 @@ const LEVEL_W = MAP_W * TILE;
 // room, fluid fill on small (phone) screens where floor(scale) would
 // leave the game postage-stamp sized.
 const touchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+// The store apps run this same file with data-app="store" on <html> (set by
+// creepydoll-mobile's build). There: no leaderboard, assists in the open
+// instead of behind a password, and the run is kept between launches.
+const storeApp = document.documentElement.dataset.app === 'store';
+let touchUI = touchDevice;      // prompts name the on-screen buttons, not keys
 function fitCanvas() {
-  const availH = window.innerHeight - (touchDevice ? 8 : 40);
+  const availH = window.innerHeight - (touchDevice ? 0 : 40);
   let s = Math.min(window.innerWidth / VIEW_W, availH / VIEW_H);
-  s = s >= 2 ? Math.floor(s) : Math.max(0.5, s);
+  // dense phone and tablet screens fill: a 6-or-7 device-pixel step is invisible
+  if (!(touchDevice && window.devicePixelRatio >= 2)) s = s >= 2 ? Math.floor(s) : s;
+  s = Math.max(0.5, s);
+  const h = Math.round(VIEW_H * s);
   canvas.style.width = Math.round(VIEW_W * s) + 'px';
-  canvas.style.height = Math.round(VIEW_H * s) + 'px';
+  canvas.style.height = h + 'px';
+  // tablets have room to spare below: give it to the thumbs
+  document.body.style.justifyContent =
+    touchDevice && window.innerHeight - h > 100 ? 'flex-start' : '';
 }
 window.addEventListener('resize', fitCanvas);
 fitCanvas();
@@ -2525,7 +2536,7 @@ function startAudio() {
 function initAudio() {
   AC = new (window.AudioContext || window.webkitAudioContext)();
   masterGain = AC.createGain();
-  masterGain.gain.value = 0.5;
+  masterGain.gain.value = muted ? 0 : 0.5;
   masterGain.connect(AC.destination);
 
   // low haunted drone
@@ -2803,12 +2814,18 @@ function playAmbient(stage) {
 /* ---------------- input ---------------- */
 const keys = {};
 let muted = false;
+if (storeApp) try { muted = localStorage.getItem('creepydoll-muted') === '1'; } catch (e) {}
+function setMuted(m) {
+  muted = m;
+  if (masterGain) masterGain.gain.value = muted ? 0 : 0.5;
+  if (storeApp) try { localStorage.setItem('creepydoll-muted', m ? '1' : '0'); } catch (e) {}
+}
 window.addEventListener('keydown', e => {
+  if (e.isTrusted) touchUI = false;           // a real keyboard: name its keys
   if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' '].includes(e.key)) e.preventDefault();
   startAudio();
   if (e.key === 'M' && e.shiftKey) {          // Shift+M: silence / unsilence
-    muted = !muted;
-    if (masterGain) masterGain.gain.value = muted ? 0 : 0.5;
+    setMuted(!muted);
     return;
   }
   if (e.key === 'P' && e.shiftKey) {          // Shift+P: the performance readout
@@ -2817,6 +2834,7 @@ window.addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'Escape') { togglePause(); return; }
+  if (paused && gridMenu()) { handleGridKeys(e.key); return; }
   if (paused && e.key === 'Tab') {            // pause screen: flip to her keepsakes
     e.preventDefault();
     pauseTab = pauseTab === 'ach' ? 'menu' : 'ach';
@@ -2831,13 +2849,26 @@ window.addEventListener('keydown', e => {
     handleAssistKeys(e.key);               // the pause screen is the assist menu
     return;
   }
-  if (AC && AC.state === 'suspended' && !paused) AC.resume();
+  wakeAudio();
   if (state === 'win' && handleBoardKeys(e.key)) return;
   keys[e.key.toLowerCase()] = true;
   handleMenuKeys(e.key);
 });
 window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
-canvas.addEventListener('pointerdown', () => { startAudio(); if (AC && AC.state === 'suspended') AC.resume(); });
+// iOS also has an 'interrupted' state (a call, Siri), so: anything but running
+function wakeAudio() { if (AC && AC.state !== 'running' && !paused) AC.resume(); }
+canvas.addEventListener('pointerdown', () => { startAudio(); wakeAudio(); });
+window.addEventListener('pointerup', wakeAudio);
+
+// leaving the app (or the tab) stops the night where it stands
+function dropKeys() { Object.keys(keys).forEach(k => { keys[k] = false; }); }
+document.addEventListener('visibilitychange', () => {
+  dropKeys(); releaseTouch();
+  if (document.hidden) {
+    if (!paused) togglePause();
+    if (AC) AC.suspend();
+  } else wakeAudio();
+});
 
 /* ---------------- gamepad: an Xbox pad speaks the same keys ----------------
    Polled each frame; button/stick edges are re-dispatched as the keyboard
@@ -2874,48 +2905,152 @@ function pollGamepad() {
 /* ---------------- touch: on-screen controls, same key events ----------------
    Built by the game itself on touch devices (no markup changes, CSP-safe),
    so the Capacitor/UWP wrappers get controls for free. */
+const touchKeys = new Set();     // keys the fingers are holding right now
+function touchKey(key, down) {
+  if (down === touchKeys.has(key)) return;
+  if (down) touchKeys.add(key); else touchKeys.delete(key);
+  window.dispatchEvent(new KeyboardEvent(down ? 'keydown' : 'keyup', { key }));
+}
+function releaseTouch() { [...touchKeys].forEach(k => touchKey(k, false)); }
+// which way a thumb at (dx, dy) from the pad's middle is pushing, -1..1.
+// On foot one direction wins, and sideways wins ties (up is a jump);
+// in the air she can go diagonally.
+function padDirs(dx, dy) {
+  const ax = Math.abs(dx), ay = Math.abs(dy);
+  if (Math.hypot(dx, dy) < 0.16) return [];
+  const h = dx < 0 ? 'ArrowLeft' : 'ArrowRight', v = dy < 0 ? 'ArrowUp' : 'ArrowDown';
+  if (dragon.ridden || saucer.active)
+    return [ax > ay * 0.41 && h, ay > ax * 0.41 && v].filter(Boolean);
+  return [ay > ax * 1.2 ? v : h];
+}
 function buildTouchControls(force) {
   if (!force && !touchDevice) return;
   if (document.getElementById('touch-l')) return;
   const style = document.createElement('style');
+  // --u is one button: about 46pt on a phone, up to 84pt on a big iPad
   style.textContent =
-    '#touch-l,#touch-r{position:fixed;bottom:max(12px,env(safe-area-inset-bottom));' +
-    'display:flex;gap:10px;z-index:9;user-select:none;-webkit-user-select:none;touch-action:none}' +
-    '#touch-l{left:max(12px,env(safe-area-inset-left))}' +
-    '#touch-r{right:max(12px,env(safe-area-inset-right))}' +
-    '.tbtn{width:52px;height:52px;border-radius:14px;border:2px solid #4a3f66;' +
-    'background:rgba(20,12,34,0.55);color:#cfc3e8;font:700 16px monospace;' +
-    'touch-action:none;padding:0}' +
-    '.tbtn:active{background:rgba(90,60,140,0.6)}' +
-    '#touch-sys{position:fixed;top:10px;right:10px;display:flex;gap:8px;z-index:9}' +
-    '#touch-sys .tbtn{width:40px;height:40px;font-size:13px}' +
+    ':root{--u:clamp(44px,11.5vh,84px)}' +
+    'html,body{touch-action:none;overscroll-behavior:none;-webkit-user-select:none;' +
+    'user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}' +
+    '#touch-l,#touch-r,#touch-sys{position:fixed;z-index:9;touch-action:none}' +
+    // the notch side of a phone is blank down where the thumbs are: use it
+    '#touch-l{left:max(12px,calc(env(safe-area-inset-left) - 44px));width:calc(var(--u)*3);height:calc(var(--u)*3)}' +
+    '#touch-l,#touch-r{bottom:max(12px,env(safe-area-inset-bottom))}' +
+    '#touch-r{right:max(12px,calc(env(safe-area-inset-right) - 44px));display:grid;gap:10px;' +
+    'grid-template-columns:repeat(2,calc(var(--u)*1.3))}' +
+    '.tbtn{height:calc(var(--u)*1.3);border-radius:22%;border:2px solid #6a5c90;' +
+    'background:rgba(20,12,34,0.32);color:#f0e8ff;text-shadow:0 1px 2px #000;font:700 calc(var(--u)*0.28) monospace;' +
+    'touch-action:none;padding:0;-webkit-user-select:none;user-select:none}' +
+    '#touch-l .tbtn{position:absolute;width:var(--u);height:var(--u);' +
+    'font-size:calc(var(--u)*0.42);pointer-events:none}' +
+    '.tbtn.on{background:rgba(110,76,170,0.75)}' +
+    '#touch-sys{top:max(4px,env(safe-area-inset-top));left:50%;transform:translateX(-50%)}' +
+    '#touch-sys .tbtn{width:max(56px,calc(var(--u)*0.8));height:max(44px,calc(var(--u)*0.6));border-radius:12px}' +
+    'body[data-ui="menu"] #touch-l,body[data-ui="menu"] #touch-r,' +
+    'body[data-ui="menu"] #touch-sys{display:none}' +
     (touchDevice ? '.hint{display:none}' : '');
   document.head.appendChild(style);
-  const mk = (parent, label, key) => {
+  const add = (parent, label, name) => {
     const el = document.createElement('button');
     el.className = 'tbtn';
     el.textContent = label;
-    const send = (type, e) => {
-      e.preventDefault();
-      window.dispatchEvent(new KeyboardEvent(type, { key }));
-    };
-    el.addEventListener('pointerdown', e => send('keydown', e));
-    el.addEventListener('pointerup', e => send('keyup', e));
-    el.addEventListener('pointercancel', e => send('keyup', e));
-    el.addEventListener('pointerleave', e => send('keyup', e));
+    el.setAttribute('aria-label', name);
     el.addEventListener('contextmenu', e => e.preventDefault());
     parent.appendChild(el);
+    return el;
+  };
+  const hold = (el, e) => { try { el.setPointerCapture(e.pointerId); } catch (err) {} };
+  const mk = (parent, label, name, key) => {
+    const el = add(parent, label, name);
+    const set = (e, down) => {
+      e.preventDefault();
+      if (down) { touchUI = true; hold(el, e); }
+      el.classList.toggle('on', down);
+      touchKey(key, down);
+    };
+    el.addEventListener('pointerdown', e => set(e, true));
+    for (const t of ['pointerup', 'pointercancel', 'lostpointercapture'])
+      el.addEventListener(t, e => set(e, false));
   };
   const L = document.createElement('div'); L.id = 'touch-l';
   const R = document.createElement('div'); R.id = 'touch-r';
   const S = document.createElement('div'); S.id = 'touch-sys';
   document.body.appendChild(L); document.body.appendChild(R); document.body.appendChild(S);
-  mk(L, '◀', 'ArrowLeft'); mk(L, '▶', 'ArrowRight');
-  mk(L, '▲', 'ArrowUp');   mk(L, '▼', 'ArrowDown');
-  mk(R, 'C', 'c'); mk(R, 'Z', 'z'); mk(R, 'X', 'x'); mk(R, 'A', ' ');
-  mk(S, '⏎', 'Enter'); mk(S, '⏸', 'Escape');
+  // the pad is one surface: a thumb can slide from one way to the other
+  const arrows = {};
+  for (const [label, name, key, x, y] of [
+    ['◀\uFE0E', 'left', 'ArrowLeft', 0, 1], ['▶\uFE0E', 'right', 'ArrowRight', 2, 1],
+    ['▲\uFE0E', 'up, enter doors', 'ArrowUp', 1, 0], ['▼\uFE0E', 'down, power jump', 'ArrowDown', 1, 2]]) {
+    const el = arrows[key] = add(L, label, name);
+    el.style.left = 'calc(var(--u)*' + x + ')'; el.style.top = 'calc(var(--u)*' + y + ')';
+  }
+  let padId = null;
+  const steer = dirs => {
+    for (const k in arrows) {
+      arrows[k].classList.toggle('on', dirs.includes(k));
+      touchKey(k, dirs.includes(k));
+    }
+  };
+  const aim = e => {
+    const r = L.getBoundingClientRect();
+    steer(padDirs((e.clientX - r.left) / r.width * 2 - 1, (e.clientY - r.top) / r.height * 2 - 1));
+  };
+  L.addEventListener('pointerdown', e => {
+    e.preventDefault(); touchUI = true;
+    padId = e.pointerId; hold(L, e); aim(e);
+  });
+  L.addEventListener('pointermove', e => { if (e.pointerId === padId) aim(e); });
+  for (const t of ['pointerup', 'pointercancel', 'lostpointercapture'])
+    L.addEventListener(t, e => { if (e.pointerId === padId) { padId = null; steer([]); } });
+  mk(R, 'KICK', 'kick', 'x'); mk(R, 'PUNCH', 'punch', 'z');
+  mk(R, 'DUCK', 'duck', 'c'); mk(R, 'JUMP', 'jump', ' ');
+  mk(S, 'II', 'pause', 'Escape');
 }
 buildTouchControls();
+
+/* ---------------- screens without controls: a tap is the answer ----------------
+   Title, interludes, game over, the win, a finished minigame and the pause
+   menu hide the buttons; a tap anywhere stands in for Enter, or picks the
+   thing it landed on. */
+let uiSeen = '', uiT = 0;
+function syncUI() {
+  const over = state === 'mini' && mini && mini.over;
+  const menu = paused || over || !(state === 'play' || state === 'mini' || state === 'boss');
+  const now = state + (paused ? ' paused' : '') + (over ? ' over' : '');
+  if (now === uiSeen) return;
+  if (storeApp && !uiSeen.startsWith(state)) {
+    if (state === 'interlude') saveRun();
+    if (state === 'win') clearRun();
+  }
+  uiSeen = now; uiT = performance.now();
+  if (menu) { releaseTouch(); document.querySelectorAll('.tbtn.on').forEach(b => b.classList.remove('on')); }
+  document.body.dataset.ui = menu ? 'menu' : 'play';
+}
+window.addEventListener('pointerup', e => {
+  if (!touchDevice || document.body.dataset.ui !== 'menu') return;
+  if (e.target && e.target.closest && e.target.closest('.tbtn')) return;
+  // a thumb still hammering PUNCH when she breaks shouldn't skip the screen
+  if (performance.now() - uiT < (paused || state === 'title' ? 150 : 600)) return;
+  touchUI = true;
+  startAudio();
+  const r = canvas.getBoundingClientRect();
+  menuTap((e.clientX - r.left) / r.width * VIEW_W, (e.clientY - r.top) / r.height * VIEW_H);
+});
+function menuTap(x, y) {
+  const hit = c => x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h;
+  if (paused) {
+    if (pauseTab === 'ach') { pauseTab = 'menu'; return; }
+    const i = gridItems().findIndex((_, n) => hit(gridCell(n)));
+    if (i >= 0) { gridSel = i; gridAct(i); }
+    return;
+  }
+  if (state === 'title' && savedRun) {
+    const i = TITLE_CELLS.findIndex(hit);
+    if (i < 0) return;
+    titleSel = i;
+  }
+  handleMenuKeys('Enter');
+}
 
 const kLeft  = () => keys['arrowleft'] || keys['a'];
 const kRight = () => keys['arrowright'] || keys['d'];
@@ -3191,7 +3326,7 @@ function drawPerf() {
 // the night never plays in slow motion. Capped so a backgrounded tab
 // returning after minutes doesn't fast-forward.
 function catchupSteps(dt) {
-  if (dt <= 24) return 1;                    // ~60Hz or faster: one step
+  if (dt <= 27) return 1;                    // ~60Hz (or 75, every other frame): one step
   return Math.min(3, Math.round(dt / (1000 / 60)));
 }
 function saveAssist() {
@@ -3205,8 +3340,8 @@ function saveAssist() {
 // stored cheat settings only apply if the password was entered before.
 try {
   const s = JSON.parse(localStorage.getItem('creepydoll-assist') || '{}');
-  if (s && typeof s === 'object' && s.unlocked === true) {
-    cheatsOn = true;
+  if (s && typeof s === 'object' && (storeApp || s.unlocked === true)) {
+    cheatsOn = !storeApp;
     assist.invuln = s.invuln === true;
     assist.hearts = s.hearts === true;
     assist.calm = s.calm === true;
@@ -3434,6 +3569,7 @@ function resetGame() {
 function togglePause() {
   if (state !== 'play' && state !== 'mini' && state !== 'boss') return;
   paused = !paused;
+  pauseTab = paused && gridMenu() ? 'menu' : pauseTab;
   if (AC) { if (paused) AC.suspend(); else AC.resume(); }
   Object.keys(keys).forEach(k => { keys[k] = false; });  // drop held inputs
 }
@@ -3460,6 +3596,7 @@ function drawAchScreen() {
 function drawPauseOverlay() {
   ctx.fillStyle = 'rgba(6,3,10,0.72)';
   ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  if (gridMenu()) { ctx.fillRect(0, 0, VIEW_W, VIEW_H); drawGridMenu(); return; }
   bigText('PAUSED', 116, 34, '#cfc3e8', 20);
   if (pauseTab === 'ach') { drawAchScreen(); return; }
   pixelText('TAB: ACHIEVEMENTS', 109, 54, '#6a5f80');
@@ -3495,7 +3632,116 @@ function drawPauseOverlay() {
   if ((frame >> 5) % 2) pixelText('ESC TO RESUME', 122, 164, '#9a8fb0');
 }
 
+/* ---------------- the pause menu for thumbs and pads ----------------
+   Big cells instead of a password line. The store apps list every assist
+   openly; on the web's touch screens they appear once unlocked. */
+const gridMenu = () => storeApp || touchUI;
+let gridSel = 0;
+const gridCell = i => ({ x: 8 + (i % 2) * 156, y: 34 + (i >> 1) * 27, w: 148, h: 23 });
+function gridItems() {
+  const onOff = v => v ? 'ON' : 'OFF';
+  const flip = k => () => { assist[k] = !assist[k]; saveAssist(); };
+  const items = [
+    ['RESUME', '', () => togglePause()],
+    ['ACHIEVEMENTS', completionPct() + '%', () => { pauseTab = 'ach'; }],
+    ['SOUND', onOff(!muted), () => setMuted(!muted)],
+    ['QUIT TO TITLE', '', quitToTitle],
+    ['REDUCED FLASH', onOff(assist.calm), flip('calm')],
+  ];
+  if (storeApp || cheatsOn) items.push(
+    ['GAME SPEED', Math.round(assist.speed * 100) + '%', () => {
+      assist.speed = SPEEDS[(SPEEDS.indexOf(assist.speed) + 1) % SPEEDS.length]; saveAssist(); }],
+    ['INVINCIBLE', onOff(assist.invuln), flip('invuln')],
+    ['INFINITE HEARTS', onOff(assist.hearts), flip('hearts')],
+    ['SKIP MINIGAMES', onOff(assist.skipMini), flip('skipMini')]);
+  if (state === 'mini' && mini && !mini.over && assist.skipMini)
+    items.push(['SKIP THIS GAME', '', () => { togglePause(); endMini(); }]);
+  return items;
+}
+function gridAct(i) { gridItems()[i][2](); sfx(500, 0.05, 'square', 0.03); }
+function handleGridKeys(key) {
+  if (pauseTab === 'ach') {
+    if (['Enter', 'Tab', ' ', 'x', 'z'].includes(key)) pauseTab = 'menu';
+    return;
+  }
+  const n = gridItems().length;
+  const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -2, ArrowDown: 2 }[key];
+  if (step) { if (gridSel + step >= 0 && gridSel + step < n) gridSel += step; }
+  else if (key === 'Enter' || key === ' ') gridAct(Math.min(gridSel, n - 1));
+}
+function drawCell(c, label, value, sel) {
+  ctx.fillStyle = sel ? '#6a5c90' : '#3a3054'; ctx.fillRect(c.x, c.y, c.w, c.h);
+  ctx.fillStyle = '#171022'; ctx.fillRect(c.x + 1, c.y + 1, c.w - 2, c.h - 2);
+  const ty = c.y + (c.h >> 1) - 2;
+  pixelText(label, value ? c.x + 8 : c.x + ((c.w - label.length * 6) >> 1), ty, '#e8d8f0');
+  if (value) pixelText(value, c.x + c.w - 8 - value.length * 6, ty, '#e8c66a');
+}
+function drawGridMenu() {
+  if (pauseTab === 'ach') {                    // all of them at once, two columns
+    const ids = Object.keys(ACHIEVEMENTS);
+    centerText('ACHIEVEMENTS ' + ids.filter(id => progress.ach[id]).length + '/' + ids.length +
+               '   COMPLETE ' + completionPct() + '%', 14, '#e8c66a');
+    ids.forEach((id, i) => {
+      const x = 22 + (i % 2) * 146, y = 28 + (i >> 1) * 10, has = !!progress.ach[id];
+      ctx.fillStyle = has ? '#e8c66a' : '#3a3054'; ctx.fillRect(x, y, 5, 5);
+      pixelText(has ? ACHIEVEMENTS[id].name : '. . .', x + 11, y, has ? '#e8d8f0' : '#8a7f9e');
+    });
+    centerText(touchUI ? 'TAP TO GO BACK' : 'ENTER TO GO BACK', 165, '#9a8fb0');
+    return;
+  }
+  bigText('PAUSED', 124, 8, '#cfc3e8', 20);
+  gridItems().forEach((it, i) => drawCell(gridCell(i), it[0], it[1], !touchUI && i === gridSel));
+}
+function quitToTitle() {
+  paused = false; pauseTab = 'menu';
+  mini = null; boss.active = false;
+  dropKeys();
+  state = 'title';
+  wakeAudio();
+}
+
+/* ---------------- the run, kept between launches (store apps) ----------------
+   Phones close apps whenever they like. Each finished level is written down
+   and the title offers to carry on from the next one. A new game leaves the
+   old run alone until it finishes a level of its own. */
+const TITLE_CELLS = [{ x: 60, y: 118, w: 200, h: 24 }, { x: 60, y: 147, w: 200, h: 24 }];
+let titleSel = 0, savedRun = null;
+function saveRun() {
+  savedRun = { level: Math.min(7, level + 1), score, creep, deaths: runDeaths, frames: runFrames,
+               minis: runMinis, parts: runParts, untouched: runUntouched, assisted: runAssisted };
+  titleSel = 0;
+  try { localStorage.setItem('creepydoll-run', JSON.stringify(savedRun)); } catch (e) {}
+}
+function clearRun() {
+  savedRun = null; titleSel = 0;
+  try { localStorage.removeItem('creepydoll-run'); } catch (e) {}
+}
+if (storeApp) try {              // validated field by field, like everything stored
+  const s = JSON.parse(localStorage.getItem('creepydoll-run') || 'null');
+  const num = (v, max) => Number.isFinite(v) && v >= 0 ? Math.min(v, max) : 0;
+  if (s && Number.isInteger(s.level) && s.level >= 2 && s.level <= 7)
+    savedRun = { level: s.level, score: Math.floor(num(s.score, 1e9)), creep: num(s.creep, CREEP.max),
+                 deaths: num(s.deaths, 1e6), frames: num(s.frames, 1e9), minis: num(s.minis, 1e3),
+                 parts: num(s.parts, 1e3), untouched: num(s.untouched, 1e3), assisted: s.assisted === true };
+} catch (e) {}
+function continueRun() {
+  const r = savedRun;
+  newRun();
+  runDeaths = r.deaths; runFrames = r.frames; runMinis = r.minis;
+  runParts = r.parts; runUntouched = r.untouched; runAssisted = r.assisted;
+  piece.active = false;
+  level = r.level;
+  resetGame();
+  setCreep(r.creep); stageSeen = creepStage(); score = r.score;
+  state = 'play';
+}
+
 function handleMenuKeys(key) {
+  if (state === 'title' && savedRun && !paused) {
+    if (key === 'ArrowUp') titleSel = 0;
+    if (key === 'ArrowDown') titleSel = 1;
+    if (key === 'Enter' && titleSel === 0) { continueRun(); return; }
+  }
   if (paused || key !== 'Enter') return;
   if (state === 'mini') {
     if (mini && mini.over) endMini();
@@ -5507,8 +5753,27 @@ function drawText(msg, x, y, color, s) {
     cx += 6 * s;
   }
 }
+// on touch screens the prompts name the buttons under her thumbs, and stay
+// centred where the keyboard wording was
+function touchWords(t) {
+  return t.replace('PRESS ANY KEY', 'TAP').replace('PRESS ENTER', 'TAP')
+    .replace('OR ENTER TO', 'TAP TO')
+    .replace('ARROWS MOVE   SPACE JUMP', 'LEFT PAD MOVES HER')
+    .replace('Z PUNCH  X KICK  C CROUCH', 'UP ENTERS GLOWING DOORS')
+    .replace('ARROWS WALK', 'PAD WALKS')
+    .replace('Z LOCK POWER', 'PUNCH LOCKS POWER')
+    .replace('Z THROW    X RE-AIM', 'PUNCH THROWS   KICK RE-AIMS')
+    .replace('CHEAT IS ON — ESC', 'IS ON — PAUSE')
+    .replace(/\bZ\b/g, 'PUNCH').replace(/\bX\b/g, 'KICK').replace('(C)', '(DUCK)');
+}
 function pixelText(msg, x, y, color) {
-  drawText(String(msg).toUpperCase(), x, y, color, 1);
+  let t = String(msg).toUpperCase();
+  if (touchUI) {
+    const w = touchWords(t);
+    x += (t.length - w.length) * 3;
+    t = w;
+  }
+  drawText(t, x, y, color, 1);
 }
 // headings keep the original heavy monospace look (the title reads better
 // in it) — only the small text moved to the bitmap font
@@ -6864,63 +7129,67 @@ function drawBossEntitiesGhidorah() {
   drawParticles();
 }
 
+// a thunderhead wearing the boy's face three times over
 function drawGhidorah() {
   const P = boss;
-  const G = '#d8b23a', g = '#8a742a', D = '#e8c66a';
+  const C = '#56648c', c = '#363f5e', L = '#8c9cc4', K = '#e8c66a';
   if (P.phase === 'run' || P.phase === 'gone') {
     if (P.phase === 'run') drawBoyAt(Math.round(P.x), 124, 'run');
     return;
   }
   const crumpled = P.phase === 'crumple', revert = P.phase === 'revert';
   const bx = Math.round(P.x), by = crumpled || revert ? 144 - 34 : 144 - P.h;
-  // wings, wide
-  if (!revert) {
-    const flap = crumpled ? 10 : Math.sin(frame / 8) * 8;
-    ctx.fillStyle = g;
-    ctx.beginPath(); ctx.moveTo(bx + 30, by + 14); ctx.lineTo(bx + 84, by - 30 + flap); ctx.lineTo(bx + 76, by + 24); ctx.fill();
-    ctx.beginPath(); ctx.moveTo(bx + 34, by + 18); ctx.lineTo(bx - 20, by - 26 + flap); ctx.lineTo(bx - 4, by + 26); ctx.fill();
-  }
-  // body
+  const puff = (x, y, r, col) => {
+    ctx.fillStyle = col; ctx.beginPath(); ctx.arc(Math.round(x), Math.round(y), r, 0, 7); ctx.fill();
+  };
   if (revert) {
     drawBoyAt(bx + 20, 124, 'crouch');
-    ctx.fillStyle = G; for (let i = 0; i < 3; i++) ctx.fillRect(bx + 4 + i * 14, 138, 10, 4);   // three crowns, on the floor
+    ctx.fillStyle = K; for (let i = 0; i < 3; i++) ctx.fillRect(bx + 4 + i * 14, 138, 10, 4);   // three crowns, on the floor
     ctx.fillStyle = '#c93a3a'; for (let i = 0; i < 3; i++) ctx.fillRect(bx + 8 + i * 14, 139, 2, 2);
-  } else {
-    ctx.save();
-    if (P.hurtT > 0 && (frame >> 1) % 2) ctx.globalAlpha = 0.55;
-    ctx.fillStyle = G; ctx.fillRect(bx + 10, by + 10, 50, 30);
-    ctx.fillStyle = g; ctx.fillRect(bx + 14, by + 34, 42, 8);
-    ctx.fillStyle = D; for (let i = 0; i < 5; i++) ctx.fillRect(bx + 14 + i * 9, by + 22, 6, 4);
-    ctx.fillStyle = g; ctx.fillRect(bx + 16, by + 42, 10, 10); ctx.fillRect(bx + 42, by + 42, 10, 10);   // legs
-    ctx.fillRect(bx + 56, by + 20, 30, 5); ctx.fillRect(bx + 80, by + 14, 10, 4);                        // tails
-    ctx.restore();
+    return;
   }
-  // necks and heads
+  ctx.save();
+  if (P.hurtT > 0 && (frame >> 1) % 2) ctx.globalAlpha = 0.55;
+  const heave = crumpled ? 0 : Math.sin(frame / 16) * 2;
+  // the cloud bank: dark underneath, lit along the top
+  for (const [x, y, r] of [[8, 40, 14], [26, 44, 15], [46, 44, 15], [64, 40, 14]]) puff(bx + x, by + y, r, c);
+  for (const [x, y, r] of [[10, 28, 14], [28, 20, 17], [48, 20, 17], [64, 30, 13]]) puff(bx + x, by + y + heave, r, C);
+  for (const [x, y, r] of [[24, 12, 7], [44, 10, 8], [62, 24, 5]]) puff(bx + x, by + y + heave, r, L);
+  // rain, and a flicker of what he is holding in
+  if (!crumpled) {
+    ctx.fillStyle = L;
+    for (let i = 0; i < 7; i++) ctx.fillRect(bx + 2 + i * 11, by + 50 + (frame * 2 + i * 13) % 12, 1, 4);
+    if (!assist.calm && frame % 90 < 5) puff(bx + 38, by + 30, 10, '#c8d4f4');
+  }
+  ctx.restore();
+  // each face rides a rope of cloud
   for (const h of P.heads) {
-    const hx = Math.round(h.x), hy = Math.round(h.y);
-    if (!revert) {
-      ctx.strokeStyle = h.hp > 0 ? G : g; ctx.lineWidth = 5;
-      ctx.beginPath(); ctx.moveTo(bx + 24, by + 14);
-      ctx.quadraticCurveTo((bx + 24 + hx + 8) / 2, Math.min(hy, by) - 20, hx + 8, hy + 6);
-      ctx.stroke(); ctx.lineWidth = 1;
+    const hx = Math.round(h.x), hy = Math.round(h.y), limp = h.hp <= 0;
+    const x0 = bx + 30, y0 = by + 14, x1 = (x0 + hx + 8) / 2, y1 = Math.min(hy, by) - 20;
+    for (let i = 0; i <= 14; i++) {
+      const t = i / 14, q = 1 - t;
+      puff(q * q * x0 + 2 * q * t * x1 + t * t * (hx + 8), q * q * y0 + 2 * q * t * y1 + t * t * (hy + 6),
+           3 + (i + (frame >> 4)) % 2, limp ? c : i % 3 ? C : L);
     }
-    if (revert) continue;
     ctx.save();
     if (P.hurtT > 0 && (frame >> 1) % 2) ctx.globalAlpha = 0.55;
-    const limp = h.hp <= 0;
-    ctx.fillStyle = limp ? g : G;
-    ctx.fillRect(hx, hy, 16, 12);
-    ctx.fillRect(hx - 6, hy + 5, 8, 6);                        // the snout, toward her
-    ctx.fillStyle = limp ? '#5a4a1a' : D;                       // the crown
-    ctx.fillRect(hx + 2, hy - 5, 12, 5); ctx.fillRect(hx + 3, hy - 8, 2, 3); ctx.fillRect(hx + 7, hy - 9, 2, 4); ctx.fillRect(hx + 11, hy - 8, 2, 3);
-    ctx.fillStyle = limp ? '#3a2a20' : (h.mode === 'charge' || h.mode === 'beam') ? '#ffffff' : '#c93a3a';
-    ctx.fillRect(hx + 3, hy + 3, 3, 2);                        // the eye
-    if (h.hp === 1 && !limp) { ctx.fillStyle = g; ctx.fillRect(hx + 6, hy - 5, 1, 5); ctx.fillRect(hx + 9, hy, 1, 6); }   // cracked
-    if (h.mode === 'charge' && (frame >> 1) % 2) { ctx.fillStyle = '#fff8c0'; ctx.fillRect(hx - 6, hy + 7, 4, 2); }
+    const hot = h.mode === 'charge' || h.mode === 'beam';
+    ctx.fillStyle = limp ? '#7c8098' : '#f0dcc4'; ctx.fillRect(hx, hy, 16, 12);     // his face, pale
+    ctx.fillStyle = limp ? c : '#4a3226';                                          // his hair
+    ctx.fillRect(hx - 1, hy - 2, 18, 4); ctx.fillRect(hx - 1, hy, 2, 7); ctx.fillRect(hx + 15, hy, 2, 7);
+    ctx.fillStyle = limp ? '#8a742a' : K;                                          // his crown
+    ctx.fillRect(hx + 2, hy - 5, 12, 4); ctx.fillRect(hx + 3, hy - 8, 2, 3); ctx.fillRect(hx + 7, hy - 9, 2, 4); ctx.fillRect(hx + 11, hy - 8, 2, 3);
+    ctx.fillStyle = limp ? c : hot ? '#6ad0ff' : '#1a1420';                        // eyes: shut, lit, or watching
+    ctx.fillRect(hx + 3, hy + 4, 3, limp ? 1 : 3); ctx.fillRect(hx + 10, hy + 4, 3, limp ? 1 : 3);
+    ctx.fillStyle = limp ? c : '#8c2f39';                                          // laughing
+    if (hot) ctx.fillRect(hx + 5, hy + 8, 6, 3);
+    else { ctx.fillRect(hx + 4, hy + 9, 8, 1); if (!limp) { ctx.fillRect(hx + 3, hy + 8, 1, 1); ctx.fillRect(hx + 12, hy + 8, 1, 1); } }
+    if (h.hp === 1 && !limp) { ctx.fillStyle = c; ctx.fillRect(hx + 6, hy - 5, 1, 5); ctx.fillRect(hx + 9, hy, 1, 6); }   // cracked
+    if (h.mode === 'charge' && (frame >> 1) % 2) { ctx.fillStyle = '#d8f0ff'; ctx.fillRect(hx + 6, hy + 12, 4, 3); }
     if (h.mode === 'beam' && h.t > 3 && h.t < 22) {
-      ctx.fillStyle = assist.calm ? '#d8d8a0' : (frame % 2 ? '#fff8c0' : '#ffe86a');
+      ctx.fillStyle = assist.calm ? '#a8c0d8' : (frame % 2 ? '#d8f0ff' : '#9adcff');
       ctx.fillRect(hx + 6, hy + 12, 5, 144 - hy - 12);
-      ctx.fillStyle = 'rgba(255,248,192,0.25)'; ctx.fillRect(hx + 2, hy + 12, 13, 144 - hy - 12);
+      ctx.fillStyle = 'rgba(200,232,255,0.25)'; ctx.fillRect(hx + 2, hy + 12, 13, 144 - hy - 12);
     }
     ctx.restore();
   }
@@ -9102,12 +9371,17 @@ function drawTitle() {
   ctx.drawImage(img, 0, (titleT >> 5) % 2);  // gentle breathing bob
   ctx.restore();
 
-  if (!AC) pixelText('press any key to wake her', 82, 128, '#9a8fb0');
-  else if ((titleT >> 5) % 2) pixelText('press ENTER to play', 100, 128, '#e8d8f0');
+  if (savedRun) {
+    drawCell(TITLE_CELLS[0], 'CONTINUE: LEVEL ' + savedRun.level, '', titleSel === 0);
+    drawCell(TITLE_CELLS[1], 'NEW GAME', '', titleSel === 1);
+    return;
+  }
+  if (!AC) centerText('press any key to wake her', 128, '#9a8fb0');
+  else if ((titleT >> 5) % 2) centerText('press ENTER to play', 128, '#e8d8f0');
 
-  pixelText('arrows move   space jump', 82, 146, '#6a5f80');
-  pixelText('z punch  x kick  c crouch', 88, 156, '#6a5f80');
-  pixelText('hold down 2s: power jump', 84, 166, '#6a5f80');
+  centerText('arrows move   space jump', 146, '#6a5f80');
+  centerText('z punch  x kick  c crouch', 156, '#6a5f80');
+  centerText('hold down 2s: power jump', 166, '#6a5f80');
 }
 
 function drawGameOver() {
@@ -9175,7 +9449,16 @@ function drawWin() {
 }
 
 /* ---------------- main loop ---------------- */
+// screens faster than 60Hz (ProMotion, most new phones) ask for more frames
+// than the night has: sit the extra ones out, or she runs double speed
+let frameDue = 0;
+function tooSoon(now) {
+  if (now > 0 && lastTickT > 0 && now - lastTickT < 15 && now < frameDue - 4) return true;
+  frameDue = Math.max(frameDue + 1000 / 60, now);
+  return false;
+}
 function tick(now) {
+  if (tooSoon(now)) { requestAnimationFrame(tick); return; }
   const t0 = performance.now();
   const dt = lastTickT > 0 && now > 0 ? now - lastTickT : 0;
   tickInner(now);
@@ -9186,6 +9469,7 @@ let perfSteps = 1;
 function tickInner(now) {
   frame++;
   pollGamepad();
+  syncUI();
   if (assist.invuln || assist.hearts || assist.speed < 1 || assist.skipMini)
     runAssisted = true;                  // any cheat on: the run can't sign
   const steps = lastTickT > 0 && now > 0 ? catchupSteps(now - lastTickT) : 1;
