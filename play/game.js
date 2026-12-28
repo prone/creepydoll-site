@@ -2950,6 +2950,9 @@ function buildTouchControls(force) {
     'body[data-ui="menu"] #touch-sys{display:none}' +
     (touchDevice ? '.hint{display:none}' : '');
   document.head.appendChild(style);
+  // two thumbs on the glass are never a pinch (Safari ignores touch-action here)
+  for (const t of ['gesturestart', 'gesturechange'])
+    document.addEventListener(t, e => e.preventDefault(), { passive: false });
   const add = (parent, label, name) => {
     const el = document.createElement('button');
     el.className = 'tbtn';
@@ -2995,6 +2998,10 @@ function buildTouchControls(force) {
     const r = L.getBoundingClientRect();
     steer(padDirs((e.clientX - r.left) / r.width * 2 - 1, (e.clientY - r.top) / r.height * 2 - 1));
   };
+  // iOS reads a held button as text to magnify and two quick taps as a zoom;
+  // refusing the touch stops both, and the pointer events still arrive
+  for (const el of [L, R, S])
+    el.addEventListener('touchstart', e => e.preventDefault(), { passive: false });
   L.addEventListener('pointerdown', e => {
     e.preventDefault(); touchUI = true;
     padId = e.pointerId; hold(L, e); aim(e);
